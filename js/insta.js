@@ -89,11 +89,17 @@
   var LINK_LS = "akegazi.instalink.v1";
   function linkKey(url) { var m = String(url).match(/instagram\.com\/(?:[\w.]+\/)?(?:p|reels?|tv)\/([\w-]+)/); return m ? m[1] : ""; }
   function linkMem() { try { return JSON.parse(localStorage.getItem(LINK_LS)) || {}; } catch (e) { return {}; } }
+  // 온전히 읽은 결과만 기억한다 — 표지만 왔거나 일부 분석이 실패한 반쪽을 기억하면 30일 동안 그것만 나온다.
+  // 새 워커는 link.complete 로 알려 준다. 없으면(옛 워커·예전에 저장된 것) 사진 목록을 다 읽었는지로 본다.
+  function isWhole(v) {
+    var lk = (v && v.link) || {};
+    return lk.complete != null ? lk.complete : (lk.via === "carousel" && !(v.usage && v.usage.failed));
+  }
   function cachedLink(url) {
     var k = linkKey(url), mem = linkMem(), hit = k && mem[k];
-    if (hit && Date.now() - hit.t < 30 * 24 * 3600 * 1000) return Promise.resolve(hit.v);
+    if (hit && Date.now() - hit.t < 30 * 24 * 3600 * 1000 && isWhole(hit.v)) return Promise.resolve(hit.v);
     return postLink(url, 0).then(function (v) {
-      if (k && v && v.places && v.places.length) {
+      if (k && isWhole(v) && v.places && v.places.length) {
         mem = linkMem(); mem[k] = { t: Date.now(), v: v };
         var keys = Object.keys(mem);
         if (keys.length > 50) keys.sort(function (a, b) { return mem[a].t - mem[b].t; }).slice(0, keys.length - 50).forEach(function (x) { delete mem[x]; });
@@ -161,12 +167,13 @@
   function cityCenter(city) {
     if (!city) return Promise.resolve(null);
     if (!cityMem[city]) {
-      cityMem[city] = TP.geo.geocode(city).then(function (l) { return (l && l[0]) ? { lat: l[0].lat, lon: l[0].lon } : null; }, function () { return null; });
+      cityMem[city] = TP.geo.geocode(city).then(function (l) { return (l && l[0]) ? { lat: l[0].lat, lon: l[0].lon } : null; }, function () { delete cityMem[city]; return null; });
     }
     return cityMem[city];
   }
   // 위치 찾기는 차례로 — OSM(Nominatim)은 초당 1회 정책이라 한꺼번에 쏘면 막힌다
   var geoQueue = Promise.resolve();
+  // 담지 못했으면(보관함이 가득 참 등) null, 담았으면 위치를 찾았는지 알려 주는 약속
   function addToTrip(p, target) {
     var S = TP.store;
     S.setActive(target.tripId);
@@ -179,18 +186,19 @@
       address: p.address || "",
       note: "📸 인스타에서 찾은 장소"
     });
-    if (!s) return Promise.resolve(false);
+    if (!s) return null;
     // 이름으로 먼저, 못 찾으면 게시물에 적힌 주소로(작은 가게는 OSM 에 이름이 없고 주소만 있는 경우가 많다)
     // 마지막 수단: 번지(11, 3 / 6/1,6 …)와 건물명을 떼고 골목·거리만 — 가게 자리는 아니어도 그 거리에 핀이 찍힌다
     var street = String(p.address || "").split(",").map(function (x) { return x.trim(); })
       .filter(function (x) { return /[a-z]/i.test(x) && !/mall|hotel|plaza|tower|center|centre|\d+f\b/i.test(x); })
       .map(function (x) { return x.replace(/^[\d\s\/-]+/, "").trim(); })[0] || "";
-    var queries = [[p.name || p.name_ko, p.area], [p.address, p.area], [street, (p.area || "").split(" ")[0]]]
+    var queries = [[p.name || p.name_ko, p.area], [p.address, p.area], [street, p.area]]
       .map(function (a) { return a.filter(Boolean).join(" "); })
       .filter(function (q, i, arr) { return q && (i === 0 || p.address) && arr.indexOf(q) === i; });
     // 🔴 OSM 은 이름이 같은 다른 나라 가게를 준다("The Family" → 미국 — 2026-09-27 실측).
-    // 게시물 도시(area 첫 단어, 없으면 여행 지역)의 중심에서 NEAR_KM 안의 결과만 받는다.
-    var city = (p.area || "").split(/\s+/)[0] || ((S.trip(target.tripId) || {}).region || "");
+    // 게시물 도시(area 전체, 못 찾으면 여행 지역)의 중심에서 NEAR_KM 안의 결과만 받는다.
+    // area 첫 단어만 쓰면 "New York SoHo" 가 "New" 로 검색돼 엉뚱한 중심이 잡히고 옳은 결과를 버린다.
+    var region = (S.trip(target.tripId) || {}).region || "";
     function findFirst(center, i) {
       if (i >= queries.length) return Promise.resolve([]);
       return TP.geo.geocode(queries[i]).then(function (list) {
@@ -199,7 +207,7 @@
       }, function () { return findFirst(center, i + 1); });
     }
     geoQueue = geoQueue.then(function () {
-      return cityCenter(city).then(function (center) { return findFirst(center, 0); }).then(function (list) {
+      return cityCenter(p.area).then(function (c) { return c || cityCenter(region); }).then(function (center) { return findFirst(center, 0); }).then(function (list) {
         var r = list && list[0];
         if (!r) return false;
         S.setActive(target.tripId);                      // 사이에 다른 여행을 열었어도 제자리에 쓴다
@@ -241,12 +249,19 @@
         var tg = ctx.target();
         if (!tg) return;
         btns.forEach(function (b) { b.disabled = true; b.textContent = "…"; });
-        var jobs = list.map(function (p) { return addToTrip(p, tg); });
-        btns.forEach(markAdded);
-        U.toast(list.length + "곳을 " + tg.label.replace(/^.* · /, "") + "에 담았어요 · 위치 찾는 중…");
+        var jobs = [];
+        list.forEach(function (p, i) {
+          var job = addToTrip(p, tg);
+          if (job) { jobs.push(job); markAdded(btns[i]); }
+          else { btns[i].disabled = false; btns[i].textContent = "＋"; }
+        });
+        var left = list.length - jobs.length;
+        var full = left ? (tg.wish ? "보관함이 가득 찼어요" : "이 날짜에 담지 못했어요") + " · " + left + "곳은 담지 않았어요" : "";
+        if (!jobs.length) { U.toast(full); return; }
+        U.toast(full || jobs.length + "곳을 " + tg.label.replace(/^.* · /, "") + "에 담았어요 · 위치 찾는 중…");
         Promise.all(jobs).then(function (res) {
           var miss = res.filter(function (ok) { return !ok; }).length;
-          U.toast(miss ? (miss + "곳은 위치를 못 찾았어요 — 일정에서 직접 지정해 주세요") : "위치까지 모두 찾았어요 🗺");
+          U.toast(full ? full : miss ? (miss + "곳은 위치를 못 찾았어요 — 일정에서 직접 지정해 주세요") : "위치까지 모두 찾았어요 🗺");
           if (onDone) onDone(tg);
         });
       }
@@ -334,7 +349,8 @@
           status.textContent = "사진 준비 중…";
           Promise.all(files.map(function (f) { return shrink(f).catch(function () { return null; }); })).then(function (list) {
             list.forEach(function (s) { if (s) shots.push(s); });
-            status.textContent = "";
+            var bad = list.filter(function (s) { return !s; }).length;
+            status.textContent = bad ? bad + "장은 읽지 못했어요 (JPG·PNG로 올려 주세요)" : "";
             drawThumbs();
           });
         });

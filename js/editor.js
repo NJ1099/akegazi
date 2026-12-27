@@ -327,12 +327,11 @@
         });
         var fareInput = fareCtl.destInput;                       // 예상요금 placeholder 갱신용
         var modeWrap = el("div.chips");
-        function legKm() { return (TP.geo.hasCoord(prevStop) && TP.geo.hasCoord(f)) ? TP.geo.haversine(prevStop, f) / 1000 : null; }
         function updFare() {
           var m = f.arriveBy;
           if (!m) fareInput.placeholder = "이동수단을 고르면 예상요금";
           else if (m === "walk" || m === "none") fareInput.placeholder = "무료";
-          else fareInput.placeholder = "예상 " + TP.money.format(TP.money.estimateFare(legKm(), m, cur), cur);
+          else fareInput.placeholder = "예상 " + TP.money.format(TP.render.legFare(prevStop, Object.assign({}, f, { fareAmount: null }), cur), cur);   // 카드·예산과 같은 계산
         }
         MODES.forEach(function (mo) {
           modeWrap.appendChild(el("button.chip" + (f.arriveBy === mo[0] ? ".is-on" : ""), {
@@ -537,8 +536,9 @@
       var v = raw.replace(/[^0-9:]/g, "");
       var digits = v.replace(/:/g, "");
       if (digits.length > 4) digits = digits.slice(0, 4);
-      // 끝에서 타이핑 중 + 콜론 없음 + 3자리↑ → 자동 콜론(중간을 고치는 중엔 건드리지 않아 자유 편집 가능)
-      if (atEnd && v.indexOf(":") < 0 && digits.length >= 3) v = digits.slice(0, 2) + ":" + digits.slice(2);
+      // 끝에서 타이핑 중 + 콜론 없음 + 4자리 → 자동 콜론(중간을 고치는 중엔 건드리지 않아 자유 편집 가능)
+      // 3자리에서 끊으면 930 이 93:0 이 된다 — 3자리는 칸을 벗어날 때 normalizeHM 이 09:30 으로 고친다
+      if (atEnd && v.indexOf(":") < 0 && digits.length === 4) v = digits.slice(0, 2) + ":" + digits.slice(2);
       if (v !== raw) {
         inp.value = v;
         if (!atEnd) { var np = Math.min(caret, v.length); try { inp.setSelectionRange(np, np); } catch (e) {} }
@@ -689,10 +689,14 @@
     }
     // 공항 좌표를 구글 검색으로 채워, 교통비 거리계산이 정상 동작하도록(좌표 없으면 기본요금만 나옴)
     if (legs.length && f.region) {
+      var tid = store.activeId();
       TP.geo.geocode(f.region + " 공항").then(function (list) {
         var r = (list && list[0]) || null;
         if (r && r.lat != null && r.lon != null) {
-          legs.forEach(function (lg) { store.updateStop(lg.dayId, lg.id, { lat: r.lat, lon: r.lon, address: r.address || "" }); });
+          // 그 사이 다른 여행을 열었어도 만든 여행에 쓰고, 보던 여행으로 되돌린다(updateStop 은 활성 여행만 고친다)
+          var seen = store.activeId();
+          legs.forEach(function (lg) { store.setActive(tid); store.updateStop(lg.dayId, lg.id, { lat: r.lat, lon: r.lon, address: r.address || "" }); });
+          store.setActive(seen);
         }
       }).catch(function () {});
     }

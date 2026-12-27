@@ -61,14 +61,15 @@
     if (!query) return Promise.resolve([]);
     var k = geoKey(query);
     var hit = geoMem[k];
-    if (hit && (Date.now() - hit._t) < GEO_TTL && hit.v && hit.v.length) return Promise.resolve(hit.v.slice());
+    // placeId 도 ok 표시도 없는 기록은 구글이 막힌 날 받은 무료 결과일 수 있다(v31 이전엔 구분 없이 저장했다) → 다시 찾는다
+    if (hit && (Date.now() - hit._t) < GEO_TTL && hit.v && hit.v.length && (hit.ok || hit.v[0].placeId)) return Promise.resolve(hit.v.slice());
     if (geoInflight[k]) return geoInflight[k];
 
-    var p;
+    var p, googleDown = false;
     if (TP.gmaps && TP.gmaps.hasKey()) {
       p = googleGeocode(query).then(function (list) {
         return list.length ? list : keylessGeocode(query);   // 구글 무결과 → 폴백
-      }).catch(function () { return keylessGeocode(query); }); // 구글 오류 → 폴백
+      }, function () { googleDown = true; return keylessGeocode(query); }); // 구글 오류 → 폴백
     } else {
       p = keylessGeocode(query);
     }
@@ -76,7 +77,8 @@
       return (list && list.length) ? list : aiNameGeocode(query);   // 전부 0건 → 이름을 바꿔 한 번 더
     });
     p = p.then(function (list) {
-      if (list && list.length) { geoMem[k] = { _t: Date.now(), v: list }; geoSave(); }   // 무결과·실패는 캐시하지 않음
+      // 무결과·실패, 그리고 구글이 막힌 동안의 임시 결과는 캐시하지 않는다(구글이 돌아오면 다시 찾게)
+      if (list && list.length && !googleDown) { geoMem[k] = { _t: Date.now(), ok: 1, v: list }; geoSave(); }
       return list;
     });
     p.then(function () { delete geoInflight[k]; }, function () { delete geoInflight[k]; });
@@ -253,6 +255,7 @@
   }
 
   // 키리스 폴백: Nominatim(OSM) → Open-Meteo(도시명)
+  // OSM 이 실패했는데 도시명 검색도 비었으면 '결과 없음'이 아니라 실패다 → 거부(화면이 다르게 안내한다)
   function keylessGeocode(query) {
     var nomi = "https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&extratags=1&limit=6&accept-language=ko&q=" + encodeURIComponent(query);
     return nominatim(nomi).then(function (arr) {
@@ -267,7 +270,9 @@
       });
       if (out.length) return out;
       return omFallback(query);
-    }).catch(function () { return omFallback(query); });
+    }, function (err) {
+      return omFallback(query).then(function (list) { if (!list.length) throw err; return list; });
+    });
   }
   /* 마지막 폴백: 이름 바꿔 다시 찾기.
    * 구글 검색이 막히면(결제 중지 등) OSM 만 남는데, OSM 은 "그랜드 센터 포인트 룸피니 방콕" 같은
@@ -291,7 +296,10 @@
       var qs = (j && Array.isArray(j.queries)) ? j.queries : [];
       // 후보를 차례로(Nominatim 은 초당 1회 정책) — 첫 적중에서 멈춘다
       return qs.reduce(function (acc, q2) {
-        return acc.then(function (found) { return found.length ? found : keylessGeocode(q2); });
+        return acc.then(function (found) {
+          // 한 후보가 실패해도 다음 후보는 찾아본다. 실패가 낀 결과는 기억하지 않는다.
+          return found.length ? found : keylessGeocode(q2).catch(function () { delete aiMem[k]; return []; });
+        });
       }, Promise.resolve([]));
     }).catch(function () { delete aiMem[k]; return []; });
     return aiMem[k];
@@ -313,7 +321,7 @@
           lat: normLat(r.latitude), lon: normLon(r.longitude)
         };
       });
-    }).catch(function () { return []; });
+    });
   }
 
   /* ---------- 동선 최적화 ----------
@@ -549,12 +557,14 @@
      허용돼 있어야 동작(없으면 null → 직선거리×도로계수 폴백). 대중교통 요금이 오면 그대로 사용. */
   /* 실거리 캐시 — Distance Matrix 도 호출당 과금인데, 두 좌표 사이의 도로 거리는 사실상 변하지 않는다.
    * 메모리에만 두면 새로고침할 때마다 하루치(장소 15곳이면 ~11건)를 통째로 다시 사서 쓰게 된다.
-   * 성공한 조회만 저장한다(실패는 회선 문제일 수 있으므로 다음 기회에 다시 시도). */
+   * 성공과 "경로 없음"(구글이 확정한 답 · 7일)만 저장한다. 그 밖의 실패는 회선 문제일 수 있으므로
+   * 세션 동안만 기억하고(렌더 루프 방지), 연결이 돌아오면 resetRoadFailures 로 지워 다시 시도한다. */
   var ROAD_LS_KEY = "akegazi.road.v1";
   var ROAD_TTL = 30 * 24 * 3600 * 1000;   // 30일
+  var ROAD_NONE_TTL = 7 * 24 * 3600 * 1000;   // "경로 없음"은 짧게 — 노선이 생길 수 있다
   var ROAD_MAX = 500;
   var roadCache = {};      // key → {km,min,fareValue?,fareCurrency?} | null(실패) | undefined(미조회)
-  var roadStamp = {};      // key → 저장 시각(영속 캐시 정리용)
+  var roadStamp = {};      // key → 저장 시각(영속 캐시 정리용 · 값이 null 인데 시각이 있으면 "경로 없음")
   var roadFetching = {};
   (function loadRoads() {
     try {
@@ -562,7 +572,7 @@
       var now = Date.now();
       Object.keys(raw).forEach(function (k) {
         var e = raw[k];
-        if (e && e.v && (now - e._t) < ROAD_TTL) { roadCache[k] = e.v; roadStamp[k] = e._t; }
+        if (e && (e.v || e.none) && (now - e._t) < (e.v ? ROAD_TTL : ROAD_NONE_TTL)) { roadCache[k] = e.v || null; roadStamp[k] = e._t; }
       });
     } catch (e) {}
   })();
@@ -574,7 +584,7 @@
         keys.slice(0, keys.length - ROAD_MAX).forEach(function (k) { delete roadStamp[k]; });
       }
       var out = {};
-      Object.keys(roadStamp).forEach(function (k) { if (roadCache[k]) out[k] = { _t: roadStamp[k], v: roadCache[k] }; });
+      Object.keys(roadStamp).forEach(function (k) { out[k] = roadCache[k] ? { _t: roadStamp[k], v: roadCache[k] } : { _t: roadStamp[k], none: true }; });
       localStorage.setItem(ROAD_LS_KEY, JSON.stringify(out));
     } catch (e) {}
   }
@@ -597,21 +607,27 @@
           origins: [{ lat: a.lat, lng: a.lon }], destinations: [{ lat: b.lat, lng: b.lon }],
           travelMode: (mode === "transit") ? "TRANSIT" : "DRIVING"
         }, function (res, status) {
-          var out = null;
+          var out = null, none = false;
           try {
             var elr = res && res.rows && res.rows[0] && res.rows[0].elements && res.rows[0].elements[0];
             if (status === "OK" && elr && elr.status === "OK" && elr.distance) {
               out = { km: elr.distance.value / 1000, min: elr.duration ? Math.round(elr.duration.value / 60) : null };
               if (elr.fare && typeof elr.fare.value === "number") { out.fareValue = elr.fare.value; out.fareCurrency = elr.fare.currency; }
             }
+            none = status === "OK" && !!elr && (elr.status === "ZERO_RESULTS" || elr.status === "NOT_FOUND");
           } catch (e) {}
           roadCache[k] = out; delete roadFetching[k];
-          if (out) { roadStamp[k] = Date.now(); roadSave(); }   // 성공만 영속화
+          if (out || none) { roadStamp[k] = Date.now(); roadSave(); }   // 확정된 답만 영속화
           resolve(out);
         });
       });
     }).catch(function () { roadCache[k] = null; delete roadFetching[k]; return null; });
     return roadFetching[k];
+  }
+
+  // 회선·한도 문제로 못 받은 구간만 잊는다("경로 없음"은 그대로 둔다)
+  function resetRoadFailures() {
+    Object.keys(roadCache).forEach(function (k) { if (!roadCache[k] && !roadStamp[k]) delete roadCache[k]; });
   }
 
   /* ---------- 구글맵 딥링크 ---------- */
@@ -656,7 +672,7 @@
     geocode: geocode, optimizeOrder: optimizeOrder, pathLen: pathLen, compactHours: compactHours,
     placeHours: placeHours, normPeriods: normPeriods, isOpenAt: isOpenAt, closesAt: closesAt, hoursOn: hoursOn, closedWeekdays: closedWeekdays,
     buildSchedule: buildSchedule, minToHm: minToHm, hmToMin: hmToMin, defaultDwell: defaultDwell,
-    cachedRoad: cachedRoad, ensureRoad: ensureRoad,
+    cachedRoad: cachedRoad, ensureRoad: ensureRoad, resetRoadFailures: resetRoadFailures,
     dirURL: dirURL, multiDirURL: multiDirURL, searchURL: searchURL
   };
 })(window.TP = window.TP || {});

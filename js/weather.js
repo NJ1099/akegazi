@@ -11,10 +11,13 @@
   var inflight = {};    // 진행 중 요청(같은 날짜·좌표의 중복 발사 방지)
   var LS_KEY = "akegazi.wx.v1";
   var TTL = 2 * 3600 * 1000;
+  var ARCHIVE_TTL = 30 * 24 * 3600 * 1000;   // 지난 날의 실측은 바뀌지 않는다
   var FAIL_TTL = 90 * 1000;   // 실패는 90초만 기억 — 회선이 돌아오면 곧 다시 시도한다
 
   var lsCache = (function () { try { return JSON.parse(localStorage.getItem(LS_KEY)) || {}; } catch (e) { return {}; } })();
-  function saveLS() { try { localStorage.setItem(LS_KEY, JSON.stringify(lsCache)); } catch (e) {} }
+  // 기온이 빈 실측은 아직 집계 전이라 짧게 둔다
+  function isFresh(e) { return Date.now() - e._t < (e._ttl || (e.v && e.v.archive && e.v.tmax != null ? ARCHIVE_TTL : TTL)); }
+  function saveLS() { try { Object.keys(lsCache).forEach(function (k) { if (!isFresh(lsCache[k])) delete lsCache[k]; }); localStorage.setItem(LS_KEY, JSON.stringify(lsCache)); } catch (e) {} }
 
   /* WMO weather code → 이모지/설명 */
   var CODES = {
@@ -39,9 +42,9 @@
       return Promise.resolve({ available: false, reason: "위치 정보 필요" });
     }
     var key = date + "|" + lat.toFixed(2) + "|" + lon.toFixed(2);
-    if (mem[key] && (Date.now() - mem[key]._t) < (mem[key]._ttl || TTL)) return Promise.resolve(mem[key].v);
+    if (mem[key] && isFresh(mem[key])) return Promise.resolve(mem[key].v);
     var cached = lsCache[key];
-    if (cached && (Date.now() - cached._t) < TTL) { mem[key] = cached; return Promise.resolve(cached.v); }
+    if (cached && isFresh(cached)) { mem[key] = cached; return Promise.resolve(cached.v); }
     // 같은 날짜·좌표를 이미 조회 중이면 그 약속을 함께 쓴다. 캐시는 "완료된" 응답만 담기 때문에,
     // 이게 없으면 여행 화면이 다시 그려질 때마다 아직 도착하지 않은 요청들이 통째로 재발사된다.
     if (inflight[key]) return inflight[key];

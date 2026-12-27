@@ -176,8 +176,26 @@
     } catch (e) {}
     STATE.trips = []; STATE.activeId = null;
   }
-  function persist() { try { localStorage.setItem(KEY, JSON.stringify({ trips: STATE.trips, activeId: STATE.activeId, customCats: STATE.customCats })); } catch (e) {} }
-  var save = TP.util.debounce(persist, 250);
+  var saveTimer = null, saveWarned = false;
+  function persist() {
+    clearTimeout(saveTimer); saveTimer = null;
+    try { localStorage.setItem(KEY, JSON.stringify({ trips: STATE.trips, activeId: STATE.activeId, customCats: STATE.customCats })); }
+    catch (e) {
+      // 용량 초과·저장 차단 — 화면은 메모리로 멀쩡해 보이므로 알려 주지 않으면 다시 열 때 사라진다
+      if (!saveWarned) { saveWarned = true; TP.util.toast("저장하지 못했어요. ⋯ 메뉴의 내보내기로 따로 보관해 주세요"); }
+    }
+  }
+  function save() { clearTimeout(saveTimer); saveTimer = setTimeout(persist, 250); }
+  function flush() { if (saveTimer) persist(); }   // 떠날 때 — 바뀐 게 없는 탭은 쓰지 않는다(다른 탭 내용을 덮어쓰지 않게)
+  /* 다른 탭이 저장했을 때 그 내용으로 바꾼다. 보고 있던 여행은 유지한다 — activeId 까지 따라가면
+   * 두 탭이 서로 setActive 로 저장을 주고받으며 끝없이 돈다. 바뀌었으면 true. */
+  function syncFromOtherTab(e) {
+    if (e.key !== KEY || !e.newValue || saveTimer) return false;
+    var mine = STATE.activeId;
+    load();
+    if (trip(mine)) STATE.activeId = mine;
+    return true;
+  }
 
   function subscribe(fn) { listeners.push(fn); }
   function notify() { save(); listeners.forEach(function (fn) { try { fn(STATE); } catch (e) {} }); }
@@ -442,7 +460,7 @@
   function importJSON(text) { addTripData(JSON.parse(text)); }   // 새 여행으로 추가
 
   TP.store = {
-    load: load, subscribe: subscribe,
+    load: load, subscribe: subscribe, flush: flush, syncFromOtherTab: syncFromOtherTab,
     trips: trips, trip: trip, activeId: activeId, activeTrip: activeTrip, setActive: setActive,
     addTrip: addTrip, addTripData: addTripData, updateTrip: updateTrip, removeTrip: removeTrip, reset: reset,
     customCats: customCats, addCustomCat: addCustomCat, removeCustomCat: removeCustomCat, usedCustomCats: usedCustomCats,

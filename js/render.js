@@ -433,7 +433,8 @@
     if (road && typeof road.km === "number") {
       if (mode === "transit" && typeof road.fareValue === "number") {       // 구글이 준 실제 대중교통 요금
         var fc = road.fareCurrency || currency;
-        return (fc === currency) ? road.fareValue : (TP.money.convert(road.fareValue, fc, currency) || road.fareValue);
+        var fv = (fc === currency) ? road.fareValue : TP.money.convert(road.fareValue, fc, currency);
+        if (fv != null) return fv;                                          // 환율을 모르는 통화면 아래 추정으로
       }
       return TP.money.estimateFare(road.km, mode, currency);
     }
@@ -539,7 +540,7 @@
   TP.render = {
     timeline: timeline, stopCard: stopCard, badgesFor: badgesFor, markRainy: markRainy,
     weatherBanner: weatherBanner, rainBanner: rainBanner, scheduleBanner: scheduleBanner,
-    dayBudget: dayBudget, tripBudget: tripBudget, budgetBanner: budgetBanner,
+    legFare: legFare, dayBudget: dayBudget, tripBudget: tripBudget, budgetBanner: budgetBanner,
     COST_CATS: BUILTIN_CATS, BUILTIN_CATS: BUILTIN_CATS, allCats: allCats,
     inferCategory: inferCategory, catLabel: catLabel,
     typeIcon: typeIcon, TYPE_ICON: TYPE_ICON, TYPE_LABEL: TYPE_LABEL,

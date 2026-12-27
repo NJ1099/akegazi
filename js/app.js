@@ -24,6 +24,10 @@
     U.$("#fileInput").addEventListener("change", doImport);
 
     window.addEventListener("hashchange", render);
+    // 저장은 0.25초 모아서 한다 → 떠날 때 남은 것을 마저 쓴다(폰은 pagehide 없이 앱이 꺼지기도 해서 가려질 때도)
+    window.addEventListener("pagehide", store.flush);
+    document.addEventListener("visibilitychange", function () { if (document.hidden) store.flush(); });
+    window.addEventListener("storage", function (e) { if (store.syncFromOtherTab(e)) render(); });
     initOffline();
     render();
     TP.share.checkIncoming();
@@ -45,6 +49,7 @@
     window.addEventListener("online", function () {
       sync();
       TP.money.resetRateFailures();   // 끊긴 동안 근사치로 버틴 환율을 실측으로 되돌린다
+      geo.resetRoadFailures();        // 못 받은 실거리도 다시 받는다
       render();
     });
     window.addEventListener("offline", sync);
@@ -191,12 +196,14 @@
     }
     return anyTime ? null : 0;
   }
-  var todaySkip = {};   // 화면에서 "다음 ›"으로 넘겨 본 칸 수(날짜별 · 새로고침하면 처음으로)
+  var todaySkip = {};   // 화면에서 "다음 ›"으로 넘겨 본 칸 수 { base, n } (날짜별 · 새로고침하면 처음으로)
   function todayCard(info) {
     var t = info.trip, d = info.day;
     var base = nextStopIndex(t, d);
-    var k = d.id, i = (base == null) ? null : base + (todaySkip[k] || 0);
-    if (i != null && i >= d.stops.length) { todaySkip[k] = 0; i = base; }
+    var k = d.id, skip = todaySkip[k];
+    if (!skip || skip.base !== base) skip = todaySkip[k] = { base: base, n: 0 };   // 시간이 지나 기준이 바뀌면 넘긴 칸도 처음부터
+    var i = (base == null) ? null : base + skip.n;
+    if (i != null && i >= d.stops.length) { skip.n = 0; i = base; }
     var s = (i != null) ? d.stops[i] : null;
     var goDay = function () { location.hash = "#/trip/" + t.id + "/day/" + d.id; };
     var head = el("div.today__head", null, [
@@ -224,7 +231,7 @@
           if (!geo.hasCoord(s) && !s.title && !s.address) { U.toast("이 장소의 위치가 아직 없어요"); return; }
           window.open(geo.dirURL(null, s, "transit"), "_blank", "noopener");   // 출발지 비움 = 현재 위치에서
         } }, ["길찾기"]),
-        (i + 1 < d.stops.length) ? el("button.btn.btn--ghost.today__next", { onclick: function () { todaySkip[k] = (todaySkip[k] || 0) + 1; render(); } }, ["다음 ›"]) : null
+        (i + 1 < d.stops.length) ? el("button.btn.btn--ghost.today__next", { onclick: function () { skip.n++; render(); } }, ["다음 ›"]) : null
       ])
     ]);
   }

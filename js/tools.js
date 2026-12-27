@@ -105,7 +105,13 @@
       view.appendChild(el("div.chips.member-chips", null, trip.members.map(function (m) {
         return el("span.chip.chip--custom", null, [m, el("button.chip__x", {
           "aria-label": m + " 빼기", title: "빼기",
-          onclick: function () { if (confirm("‘" + m + "’ 을(를) 일행에서 뺄까요? (적어 둔 기록은 남아요)")) store.removeMember(m); }
+          onclick: function () {
+            // split 이 비면 전원이 나눈 기록이다 — 빼면 정산 금액이 달라지므로 먼저 알린다
+            var used = trip.expenses.some(function (x) { return x.payer === m || !x.split.length || x.split.indexOf(m) >= 0; });
+            if (confirm("‘" + m + "’ 을(를) 일행에서 뺄까요? " + (used
+              ? "적어 둔 기록은 남지만, 이 사람이 나눠 낸 몫은 남은 사람에게 다시 나뉘고 이 사람이 낸 기록은 정산에서 빠져요."
+              : "(적어 둔 기록은 남아요)"))) store.removeMember(m);
+          }
         }, ["✕"])]);
       })));
     } else {

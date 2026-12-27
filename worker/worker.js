@@ -206,8 +206,9 @@ async function analyzePost(body, env) {
     // 캡션 쪽은 "실롬·수쿰윗" 같은 동네 이름을 장소로 내놓는 일이 잦다(실측 9건) —
     // 주소 없이 이름만 있고, 그 이름이 캡션의 나열(·,/) 안에 있거나 사진에서 찾은 곳들의 area 에 들어 있으면 버린다
     const areaWords = new Set(lists.slice(0, images.length).flat().map((p) => keyOf(p && p.area)).filter(Boolean));
+    // 한 줄 안에 구분자로 늘어놓은 것만 나열이다 — 줄마다 하나씩 적힌 것은 진짜 가게 목록이라 지우면 안 된다
     // "아속·통로·아리 등" — 끝의 "등/같은" 을 떼고 비교
-    const listed = new Set(caption.split(/[·,\/|\n.]/).map((w) => keyOf(w.replace(/\s*(등|같은|etc).*$/i, ""))).filter((k) => k.length >= 2));
+    const listed = new Set(caption.split(/[\n.]/).filter((l) => /[·,\/|]/.test(l)).flatMap((l) => l.split(/[·,\/|]/)).map((w) => keyOf(w.replace(/\s*(등|같은|etc).*$/i, ""))).filter((k) => k.length >= 2));
     lists[lists.length - 1] = lists[lists.length - 1].filter((p) => {
       if (!p || (p.address && String(p.address).trim())) return true;
       const k = keyOf(p.name_ko || p.name), k2 = keyOf(p.name);
@@ -271,17 +272,25 @@ function toBase64(buf) {
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(bin);
 }
-/* 같은 게시물(shortcode 기준)은 다시 분석하지 않는다. 장소를 하나라도 찾은 결과만 기억한다(실패·0곳은 다시 시도할 수 있게). */
+/* 게시물을 온전히 읽었나 — 인스타가 막아 표지만 왔거나, 사진을 덜 받았거나, 일부 분석이 실패한 결과는 반쪽이다.
+ * 릴스·영상(/reel/·/tv/)은 원래 표지 한 장이라 그대로 온전하다.
+ * shortcut: 사진 1장짜리 /p/ 게시물도 "cover" 라 기억하지 않는다. 막힌 것과 구분할 표시를 찾으면 넣을 것. */
+function isWholeLink(v) {
+  const l = (v && v.link) || {};
+  if ((v.usage && v.usage.failed) || l.imagesFromLink < Math.min(l.photosInPost, MAX_LINK_IMAGES)) return false;
+  return l.via === "carousel" || /\/(reel|tv)\//.test(l.url || "");
+}
+/* 같은 게시물(shortcode 기준)은 다시 분석하지 않는다. 온전히 읽고 장소를 하나라도 찾은 결과만 기억한다(실패·0곳·반쪽은 다시 시도할 수 있게). */
 async function cachedLink(body, env) {
   const m = String(body.url || "").match(/instagram\.com\/(?:[\w.]+\/)?(?:p|reels?|tv)\/([\w-]+)/);
   if (!m || typeof caches === "undefined") return analyzeLink(body, env);
   const key = new Request(`https://akegazi-cache.invalid/link/${m[1]}`);
   try {
     const hit = await caches.default.match(key);
-    if (hit) { const v = await hit.json(); v.cached = true; return v; }
+    if (hit) { const v = await hit.json(); if (isWholeLink(v)) { v.cached = true; return v; } }
   } catch {}
   const out = await analyzeLink(body, env);
-  if (out && Array.isArray(out.places) && out.places.length) {
+  if (out.link.complete && out.places.length) {
     try {
       await caches.default.put(key, new Response(JSON.stringify(out), {
         headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${LINK_CACHE_TTL}` },
@@ -344,6 +353,7 @@ async function analyzeLink(body, env) {
   const images = fetched.filter(Boolean);
   const out = await analyzePost({ images, caption: cap }, env);
   out.link = { url: clean, caption: cap.slice(0, 500), imagesFromLink: images.length, photosInPost: photoUrls.length, via };
+  out.link.complete = isWholeLink(out);   // 앱도 이 값으로 기억할지 정한다
   return out;
 }
 
